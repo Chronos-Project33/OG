@@ -1,0 +1,179 @@
+link_table:
+LOAD DISTINCT
+	wbs_element & '|' & fiscal_year & Num(fiscal_period_month_num, '00') 
+    	& '|||' & ApplyMap('map_wbs_opp', wbs_element, '') 						AS [%link_key],
+	wbs_element,
+    ApplyMap('map_wbs_opp', wbs_element, '') AS opportunity_number,
+    fiscal_year*100 + fiscal_period_month_num		 							AS year_month,
+    Null() 																		AS version,
+    fiscal_year
+RESIDENT stg_fin
+WHERE version = '$(vCurrentVersion)'
+AND Exists(%typed_wbs, wbs_element);
+
+CONCATENATE(link_table)
+LOAD DISTINCT 
+	wbs_element & '|' & 
+    fiscal_year & 
+    Num(fiscal_period_month_num, '00') & '|' & 
+    version & '|'																AS [%link_key],
+	wbs_element,
+	fiscal_year*100 + fiscal_period_month_num 									AS year_month,
+	version,
+	fiscal_year
+RESIDENT stg_fin
+WHERE Exists(%typed_wbs, wbs_element);
+
+CONCATENATE(link_table)
+LOAD DISTINCT
+	[%link_key],
+	wbs_element,
+	fiscal_year*100 + IterNo() 													AS year_month,
+    version,
+	fiscal_year
+WHILE IterNo() <= 12;
+LOAD
+	wbs_element & '||' & version & '|' & fiscal_year 							AS [%link_key],	
+	wbs_element,
+	version,
+	fiscal_year
+RESIDENT stg_alloc
+WHERE Exists(%typed_wbs, wbs_element);
+
+CONCATENATE(link_table)
+LOAD DISTINCT
+	[%link_key],
+	wbs_element,
+    opportunity_number,
+	fiscal_year*100 + IterNo()  												AS year_month,
+    version,
+	fiscal_year
+WHILE IterNo() <= 12;
+LOAD
+	wbs_element & '|||' & 
+    	fiscal_year & '|' & 
+        ApplyMap('map_wbs_opp', wbs_element, '') 								AS [%link_key],	
+	wbs_element,
+    ApplyMap('map_wbs_opp', wbs_element, '') 									AS opportunity_number,
+	Null() AS version,
+	fiscal_year
+RESIDENT stg_alloc_cur
+WHERE Exists(%typed_wbs, wbs_element);
+
+CONCATENATE(link_table)
+LOAD DISTINCT
+	[%link_key],
+    wbs_element,
+    opportunity_number,
+    fiscal_year*100 + IterNo() 													AS year_month,
+    version,
+    fiscal_year
+WHILE IterNo() <= 12;
+LOAD DISTINCT
+	wbs_element & '|||' & 
+    	fiscal_year & '|' & 
+        opportunity_number 														AS [%link_key],
+    wbs_element,
+    opportunity_number,
+    Null() AS version,
+    fiscal_year
+RESIDENT stg_bnp_alloc
+WHERE EXISTS([%typed_wbs], wbs_element);
+
+CONCATENATE(link_table)
+LOAD DISTINCT
+	wbs_element & '|' &
+    	fiscal_year & 
+        Num(fiscal_period_month, '00') & '|||' &
+        ApplyMap('map_wbs_opp', wbs_element, '') 								AS [%link_key],
+	wbs_element,
+    ApplyMap('map_wbs_opp', wbs_element, '') 									AS opportunity_number,
+    fiscal_year*100 + fiscal_period_month  										AS year_month,
+	Null()  																	AS version,
+	fiscal_year
+RESIDENT stg_sap;
+
+CONCATENATE(link_table)
+LOAD DISTINCT 
+	wbs_element & '|' & 
+    	fiscal_year & 
+        Num(fiscal_period_month_num, '00') & '|||' & 
+        opportunity_number 														AS [%link_key],
+    wbs_element,
+    opportunity_number,
+    fiscal_year*100+fiscal_period_month_num AS year_month,
+    Null() AS version,
+    fiscal_year
+RESIDENT stg_bnp;
+
+CONCATENATE(link_table)
+LOAD DISTINCT
+	wbs_element & '|' & 
+    	fiscal_year & 
+        Num(fiscal_period_month_num, '00') & '|||' &
+        ApplyMap('map_wbs_opp', wbs_element, '') 									AS [%link_key],
+    wbs_element,
+    ApplyMap('map_wbs_opp', wbs_element, '') 									AS opportunity_number,
+    fiscal_year*100 + fiscal_period_month_num 									AS year_month,
+    Null() AS version,
+    fiscal_year
+RESIDENT stg_mml_prior
+WHERE Exists(%typed_wbs, wbs_element)
+AND NOT EXISTS([%link_key], 
+	wbs_element & '|' &
+	fiscal_year &
+	Num(fiscal_period_month_num, '00') & '|||' &
+    ApplyMap('map_wbs_opp', wbs_element, '')
+);
+// above is intended to supress keys already created in the fin block and avoid forcasting issues
+// 10/22/2026 - CPM -  link rows for AMEP snapshot WBS that don't have one yet (the dropped WBS returned in Jan snapshot view). tmp_link_seen drops duplicate keys
+tmp_link_seen:
+LOAD DISTINCT [%link_key] AS %link_seen RESIDENT link_table;
+
+CONCATENATE(link_table)
+LOAD DISTINCT
+	wbs_element & '|' &
+    	fiscal_year &
+        Num(fiscal_period_month_num, '00') & '|||' &
+        ApplyMap('map_wbs_opp', wbs_element, '') AS [%link_key],
+        wbs_element,
+        ApplyMap('map_wbs_opp', wbs_element, '') AS opportunity_number,
+        fiscal_year * 100 + fiscal_period_month_num AS year_month,
+        Null() AS version, 
+        fiscal_year
+RESIDENT stg_amep_plan
+WHERE Exists(%typed_wbs, wbs_element)
+AND NOT Exists(%link_seen, wbs_element & '|' &
+          fiscal_year &
+          Num(fiscal_period_month_num, '00') & '|||' &
+          ApplyMap('map_wbs_opp', wbs_element, '')
+    	);
+        
+DROP TABLE tmp_link_seen;
+
+CONCATENATE(link_table)
+LOAD DISTINCT
+	'io|' & 
+    	internal_order & '|' & 
+    	fiscal_year &
+        Num(fiscal_period_month, '00') 											AS [%link_key],
+    internal_order,
+    fiscal_year*100+fiscal_period_month  										AS year_month,
+    fiscal_year
+RESIDENT stg_io_cost;
+
+CONCATENATE(link_table)
+LOAD DISTINCT
+	'io|' & 
+    	internal_order & '|' & 
+        fiscal_year & 
+        Num(fiscal_period_month, '00')											AS [%link_key],
+    internal_order,
+    fiscal_year*100+fiscal_period_month  										AS year_month,
+    fiscal_year
+RESIDENT stg_io_capital;
+// 10/22/2026 - CPM - Added trailing 3 table names 
+DROP TABLES stg_fin, stg_alloc, stg_alloc_cur, stg_sap, stg_io_cost, stg_io_capital, stg_bnp, stg_bnp_alloc, stg_mml_prior, tmp_typed_wbs, stg_amep_plan, tmp_amep_year;
+
+LET vT = Now();
+TRACE >>> link_table done: $(vT);
