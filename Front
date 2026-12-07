@@ -1,0 +1,16 @@
+// ME Star - Dashboard 
+// Loads qVD set built by ME Star QVDGen
+
+SET vFinQvds = 'lib://PM Express QVD Storage/ME-Financials-Star/model';
+
+FOR EACH vTbl IN 'dim_cost_center', 'dim_date','dim_internal_order','dim_nae','dim_opportunity','dim_profit_center','dim_version','dim_wbs','fact_allocation_history','fact_allocation_year','fact_io_month','fact_mml_history','fact_wbs_month','link_table'	
+
+   [$(vTbl)]:
+    NoConcatenate LOAD * FROM [$(vFinQvds)/$(vTbl).qvd](qvd);
+    TRACE >>> loaded $(vTbl);
+Next
+
+LET vT = Now();
+TRACE >>> Dashboard Load Complete: $(vT);
+
+
