@@ -1,0 +1,334 @@
+// dim_date: generated master calendar. Key = year_month (text 'YYYYMM')
+tmp_minmax:
+LOAD
+	Min(MakeDate(fiscal_year, fiscal_period_month_num, 1)) 				AS min_d,
+	Max(MakeDate(fiscal_year, fiscal_period_month_num, 1)) 				AS max_d
+RESIDENT stg_fin;
+
+CONCATENATE(tmp_minmax)
+LOAD
+	Min(MakeDate(fiscal_year, fiscal_period_month, 1)) 				AS min_d,
+	Max(MakeDate(fiscal_year, fiscal_period_month, 1)) 				AS max_d
+RESIDENT stg_sap;
+
+CONCATENATE(tmp_minmax)
+LOAD
+	Min(MakeDate(fiscal_year, fiscal_period_month, 1)) AS min_d,
+    Max(MakeDate(fiscal_year, fiscal_period_month, 1)) AS max_d
+RESIDENT stg_io_cost;
+
+tmp_minmax2:
+NoConcatenate LOAD Min(min_d) AS min_d, Max(max_d) AS max_d RESIDENT tmp_minmax;
+LET vMinDate = Num(Peek('min_d', 0, 'tmp_minmax2'));
+LET vMaxDate = Num(Peek('max_d', 0, 'tmp_minmax2'));
+DROP TABLES tmp_minmax, tmp_minmax2;
+
+dim_date: 
+LOAD 
+	*, 
+    Dual(Date(month_start_date, 'MMM-YY'), year_month) 					AS month_display,
+	Date(month_start_date, 'YYYY-MM') 									AS yyyymm,
+	Date(month_start_date, 'MM/DD/YYYY') 								AS full_date,
+	If(Year(month_start_date) =$(vCurYear) AND 
+    	Num(Month(month_start_date))=$(vCurMonth),1,0) 					AS cur_month_flag;
+LOAD 
+	Year(month_start_date) 												AS year,
+    Num(Month(month_start_date))										AS month,
+    Year(month_start_date)*100 + Num(Month(month_start_date)) AS year_month,
+    month_start_date,
+    ApplyMap('stg_date_names', Num(Month(month_start_date)), 'Unknown') AS month_name;
+LOAD 
+ 	AddMonths(Date($(vMinDate)), IterNo()-1) AS month_start_date
+AutoGenerate 1
+WHILE AddMonths(Date($(vMinDate)), IterNo()-1) <= Date($(vMaxDate));
+LET vT = Now();
+TRACE >>> dim_date done ($(vMinDate)..$(vMaxDate)): $(vT);
+ 
+// dim version: every budget version; version_rank drives sort + latest default
+dim_version:
+LOAD DISTINCT
+	version,
+    Dual(Date(MakeDate(version_year, version_month_num, 1), 'YYYY-MM'),
+		version_year*100 + version_month_num) 							AS version_year_month       
+RESIDENT stg_fin
+WHERE Len(Trim(version)) > 0;
+ 
+tmp_curver:
+LOAD FirstSortedValue(version, -version_year_month) AS cur_version RESIDENT dim_version;
+LET vCurrentVersion = Peek('cur_version', 0, 'tmp_curver');
+DROP TABLE tmp_curver;
+TRACE >>> vCurrentVersion = $(vCurrentVersion);
+        
+tmp_priorver:
+LOAD FirstSortedValue(version, -version_year_month, 2) AS prior_version RESIDENT dim_version;
+LET vPriorVersion = Peek('prior_version', 0, 'tmp_priorver');
+DROP TABLE tmp_priorver;
+TRACE >>> vPriorVersion = $(vPriorVersion);    
+        
+map_wbs_pa:
+MAPPING LOAD DISTINCT wbs_element, program_area RESIDENT stg_wbs_hier;
+map_wbs_spa:
+MAPPING LOAD DISTINCT wbs_element, sub_program_area RESIDENT stg_wbs_hier;
+map_wbs_bnp_pa:
+MAPPING LOAD DISTINCT wbs_element, program_area RESIDENT stg_bnp;
+map_proj_desc:
+MAPPING LOAD DISTINCT Left(wbs_element, 7), project_description RESIDENT stg_wbs_hier;
+map_wbs_project:
+MAPPING LOAD DISTINCT wbs_element, project RESIDENT stg_bnp;
+map_wbs_profit_center:
+MAPPING LOAD DISTINCT wbs_element, profit_center RESIDENT stg_sap;
+//////////////added below to fix profit center 10/1/2026//////////////
+map_project_profit_center:
+MAPPING LOAD DISTINCT Left(wbs_element, 7) AS proj, profit_center RESIDENT stg_sap;
+map_version_cut:
+MAPPING LOAD DISTINCT version, Num(version_year_month) RESIDENT dim_version;
+
+
+// dim_wbs (key = wbs_element) program_area/sub_program_area sit  here
+dim_wbs_base:
+LOAD DISTINCT
+	wbs_element,
+    wbs_element_description,
+    ApplyMap('map_wbs_bnp_pa', wbs_element,
+    	ApplyMap('map_wbs_pa', wbs_element, program_area))				AS program_area,
+    ApplyMap('map_wbs_spa', 
+    	wbs_element, 
+    	If(Len(Trim(sub_program_area)) > 0,	
+          sub_program_area, 
+          program_area
+        )
+    )																	AS sub_program_area,
+    ApplyMap('map_wbs_type', wbs_element, '') 							AS _raw_type,
+    wbs_element & ' - ' & wbs_element_description 						AS wbs_element_full,
+    wbs_element & '|' & wbs_element_description 						AS detailed_wbs_name
+RESIDENT stg_fin;
+
+tmp_bnp_only:
+LOAD DISTINCT wbs_element AS %view_wbs RESIDENT stg_fin;
+
+CONCATENATE(dim_wbs_base)
+
+LOAD DISTINCT
+	wbs_element,
+    wbs_element AS wbs_element_description,
+    ApplyMap('map_wbs_pa', wbs_element, program_area)					AS program_area,
+    ApplyMap('map_wbs_spa', wbs_element, 
+    	If(Len(Trim(sub_program_area)) > 0, 
+        	sub_program_area, program_area))							AS sub_program_area,
+//     program_area,
+// 	   If(Len(Trim(sub_program_area)) > 0, 
+//         	sub_program_area, program_area)								AS sub_program_area,
+	'B&P' AS _raw_type,
+    wbs_element AS wbs_element_full,
+    wbs_element AS detailed_wbs_name
+RESIDENT stg_bnp
+WHERE NOT Exists(%view_wbs, wbs_element);
+
+DROP TABLE tmp_bnp_only;
+// 10/22/2026 - CPM -  years the AMEP snapshot covers. Used later in Transform facts to turn off live AMEP plan for covered year(s)
+tmp_amep_year: 
+LOAD DISTINCT fiscal_year AS %amep_year RESIDENT stg_amep_plan;
+
+tmp_amep_seen:
+LOAD DISTINCT wbs_element AS %amep_seen RESIDENT dim_wbs_base;
+// 10/22/2026 - CPM - add AMEP WBS that only exist in the snapshot (dropped from live view) so they show under MDP/AMEP/B&P 
+CONCATENATE (dim_wbs_base)
+LOAD DISTINCT 
+	wbs_element,
+    wbs_element AS wbs_element_description,
+    'MDP' AS program_area,
+    'AMEP' AS sub_program_area,
+    'B&P' AS _raw_type,
+    wbs_element AS wbs_element_full,
+    wbs_element AS detailed_wbs_name
+RESIDENT stg_amep_plan
+WHERE NOT Exists([%amep_seen], wbs_element);
+
+DROP TABLE tmp_amep_seen;
+ 
+map_wbs_sap:
+MAPPING LOAD DISTINCT wbs_element, sap_proj_type RESIDENT stg_sap;
+
+tmp_seen_wbs:
+LOAD DISTINCT wbs_element AS %seen_wbs RESIDENT dim_wbs_base;
+
+CONCATENATE(dim_wbs_base)
+LOAD DISTINCT
+	wbs_element,
+    wbs_element AS wbs_element_description,
+    ApplyMap('map_wbs_pa', wbs_element, 'No Program Area') AS program_area,
+    ApplyMap('map_wbs_spa', wbs_element, Null()) AS sub_program_area,
+    ApplyMap('map_wbs_sap', wbs_element, '') AS _raw_type,
+    wbs_element AS wbs_element_full,
+    wbs_element AS detailed_wbs_name
+RESIDENT stg_sap
+WHERE NOT EXISTS([%seen_wbs], wbs_element);
+
+DROP TABLE tmp_seen_wbs;
+
+dim_wbs:
+LOAD
+	wbs_element,
+    wbs_element_description,
+//     Left(wbs_element, 7) 												AS project,
+	ApplyMap('map_wbs_project', wbs_element, Left(wbs_element, 7)) 		AS project,
+    ApplyMap('map_F135', Left(wbs_element, 7), Null()) 		        AS reporting_category,
+//      ApplyMap('map_F135', Left(wbs_element, 7), 'Not F135') 		        AS reporting_category,
+  ////////////////////Added below line to fix profit center line 148-151 on ////////////////////////////////////////
+   
+   ApplyMap('map_wbs_profit_center', wbs_element, 
+   ApplyMap('map_project_profit_center', 
+   ApplyMap('map_wbs_project', wbs_element, 
+   Left(wbs_element, 7)), 'No Profit Center'))                          AS profit_center,
+  
+//  ApplyMap('map_wbs_profit_center', wbs_element, 'No Profit Center')  AS wbs_profit_center,
+    ApplyMap('map_proj_desc', 
+    	ApplyMap('map_wbs_project', wbs_element, 
+        Left(wbs_element, 7)), 'NA') 									AS project_description,
+    ApplyMap('map_wbs_pm', wbs_element, 'No Manager') 					AS program_manager,
+    program_area, 
+    sub_program_area,
+    If(Match(ApplyMap('map_wbs_sap', wbs_element, ''), 'YA', 'YC', 'YK'), 'E&D',
+    	If(Match(ApplyMap('map_wbs_sap', wbs_element, ''), 'YI', 'YR'), 'IR&D',
+        	If(Match(ApplyMap('map_wbs_sap', wbs_element, ''), 'YB', 'YD', 'YJ'), 'B&P',
+            	If(Match([_raw_type], 'YA', 'YC', 'YK', 'E&D'), 'E&D',
+                	If(Match([_raw_type], 'YI', 'YR', 'IR&D'), 'IR&D',
+                    	If(Match([_raw_type], 'YB', 'YD', 'YJ', 'B&P'), 'B&P',
+                        	If(Len(Trim([_raw_type]))=0, 'Unclassified', 'Sales'))))))) AS project_type,
+    wbs_element_full,
+    detailed_wbs_name
+RESIDENT dim_wbs_base;
+DROP TABLE dim_wbs_base;
+
+// enrich dim_wbs with PM/FInance/POP; GROUP BY keeps it 1 row per wbs (no fan-out)
+LEFT JOIN(dim_wbs)
+LOAD
+	wbs_element,
+    FirstValue(project_title) 											AS project_title,
+    FirstValue(pm_name) 												AS pm_name,
+    FirstValue(finance_name) 											AS finance_name,
+    FirstValue(technical_name) 											AS technical_name,
+    FirstValue(current_year_budget) 									AS current_year_budget,
+    FirstValue(pop_start) 												AS pop_start,
+    FirstValue(pop_end) 												AS pop_end
+RESIDENT stg_wbs_poc
+GROUP BY wbs_element;
+DROP TABLE stg_wbs_poc;
+
+LEFT JOIN(dim_wbs)
+LOAD
+	wbs_element,
+	wbs1,
+    wbs1_description,
+    wbs2,
+    wbs2_description,
+    wbs3,
+    wbs3_description,
+    wbs4,
+    wbs4_description,
+    wbs5,
+    wbs5_description,
+	wbs1 & ' - ' & wbs1_description 										AS wbs1_full,
+	wbs2 & ' - ' & wbs2_description 										AS wbs2_full,
+	wbs3 & ' - ' & wbs3_description 										AS wbs3_full,
+	wbs4 & ' - ' & wbs4_description 										AS wbs4_full,
+	wbs5 & ' - ' & wbs5_description 										AS wbs5_full,
+	Left(wbs_element, 7) & ' - ' & project_description 						AS project_full
+RESIDENT stg_wbs_hier;
+DROP TABLE stg_wbs_hier;
+
+dim_profit_center:
+LOAD DISTINCT
+	profit_center,
+    profit_center_description,
+    profit_center & ' - ' & profit_center_description 						AS profit_center_full
+RESIDENT stg_sap;
+
+dim_cost_center:
+LOAD DISTINCT
+	cost_center,
+    cost_center_text,
+    cost_center & ' - ' & cost_center_text 									AS cost_center_full
+RESIDENT stg_sap;
+
+dim_nae:
+LOAD DISTINCT
+	network & '|' & activity & '|' & nae_element 							AS nae_key,
+    nae_element,
+    nae_element_short_text,
+    network,
+    network_short_text,
+    activity,
+    activity_short_text
+RESIDENT stg_sap;
+
+tmp_io:
+LOAD DISTINCT 
+    internal_order, 
+    io_description RESIDENT stg_io_cost;
+CONCATENATE(tmp_io)
+LOAD DISTINCT internal_order, io_description RESIDENT stg_io_capital;
+
+dim_internal_order:
+NOCONCATENATE LOAD 
+    internal_order, 
+    FirstValue(io_description) 												AS io_description,
+    internal_order & ' - ' & FirstValue(io_description) 					AS internal_order_full
+RESIDENT tmp_io 
+GROUP BY internal_order;
+DROP TABLE tmp_io;
+
+LEFT JOIN(dim_internal_order)
+LOAD internal_order, annual_budget, allotted, open_commitment
+RESIDENT stg_io_master;
+DROP TABLE stg_io_master;
+
+LEFT JOIN (dim_internal_order)
+LOAD
+	internal_order, 
+	FirstValue(ecar) 	AS ecar,
+    FirstValue(program_manager) AS io_program_manager,
+    FirstValue(finance_poc) AS finance_poc,
+    FirstValue(program_area) AS io_program_area,
+	FirstValue(budget_owner) AS budget_owner
+RESIDENT stg_io_capital
+GROUP BY internal_order;
+
+LET vT = Now();
+TRACE >>> dim_wbs done: $(vT);
+
+tmp_typed_wbs:
+LOAD DISTINCT 
+	wbs_element AS %typed_wbs 
+RESIDENT dim_wbs 
+WHERE Match(project_type, 'E&D', 'IR&D', 'B&P');
+
+dim_opportunity:
+LOAD Distinct
+	opportunity_number,
+    opportunity 															AS opportunity_name,
+	mp_number,
+    If(Len(mp_number) > 0, mp_number & ' - ', '') & opportunity 			AS opportunity_label
+RESIDENT stg_bnp
+WHERE Len(Trim(opportunity_number)) > 0; 
+
+tmp_opp_span:
+LOAD wbs_element,
+	MinString(opportunity_number) 											AS opp_min,
+    MaxString(opportunity_number) 											AS opp_max
+RESIDENT stg_bnp
+WHERE Len(Trim(opportunity_number)) > 0
+GROUP BY wbs_element;
+
+map_wbs_opp:
+MAPPING LOAD wbs_element, If(opp_min = opp_max, opp_min, '') 				AS opportunity_number 
+RESIDENT tmp_opp_span;
+DROP TABLE tmp_opp_span;
+dim_wbs_final:
+NOCONCATENATE 
+LOAD *
+RESIDENT dim_wbs
+WHERE Match(project_type, 'E&D', 'IR&D', 'B&P');
+DROP TABLE dim_wbs;
+RENAME TABLE dim_wbs_final TO dim_wbs;
+    
