@@ -1,0 +1,139 @@
+/* Four Facts Split by versioning behavior. Explicit *_amount measures.
+actuals/plan are version-invariant -> snapshot at vCurrentVersion. */
+
+fact_wbs_month:
+LOAD
+	wbs_element & '|' & fiscal_year & Num(fiscal_period_month_num, '00') 
+    	& '|||' & ApplyMap('map_wbs_opp', wbs_element, '') 						AS %link_key,
+	Num(plan_cost) 																AS plan_amount
+RESIDENT stg_fin
+WHERE version = '$(vCurrentVersion)'
+AND Exists(%typed_wbs, wbs_element);
+
+CONCATENATE(fact_wbs_month)
+LOAD
+	wbs_element & '|' & fiscal_year & Num(fiscal_period_month, '00') 
+    	& '|||' & ApplyMap('map_wbs_opp', wbs_element, '') 						AS %link_key,
+        
+//////////////Commented line below to fix profit center allignment//////////////////////////////////////        
+//	profit_center,
+    cost_center,
+	network & '|' & activity & '|' & nae_element 								AS nae_key,
+	sap_proj_type,
+    profitability_metric,
+    If( 
+    	$(vZeroPartialMonth)=1 	AND 
+    	$(vBeforeClose)=1		AND 
+        fiscal_year=$(vCurYear)	AND 
+        fiscal_period_month=$(vCurMonth),
+        0, 
+        Num(actual_cost_raw))   												AS actual_amount,
+	Num(pv0_cost_raw) 															AS pv0_amount
+RESIDENT stg_sap; 
+
+CONCATENATE(fact_wbs_month)
+LOAD 
+	wbs_element & '|' & fiscal_year & Num(fiscal_period_month_num, '00') 
+    	& '|||' & opportunity_number 											AS [%link_key], 
+    If(
+    	sub_program_area = 'AMEP' AND Exists(%amep_year, fiscal_year),          // 10/22/2026 - CPM - AMEP plan now comes from the snapshot block below; nulled here so we don't double count it
+    	Null(), 
+    	Num(plan_cost)
+    )    																		AS plan_amount,
+    If(fiscal_year > $(vCurYear)
+    	OR (fiscal_year = $(vCurYear) 
+        	AND fiscal_period_month_num >= $(vCurMonth)),
+        Num(mml_cost))															AS mml_amount,
+    Num(mml_cost)															    AS mml_amount_all
+RESIDENT stg_bnp;
+
+CONCATENATE(fact_wbs_month)
+LOAD
+	wbs_element & '|' & fiscal_year & Num(fiscal_period_month_num, '00') 
+    	& '|||' & ApplyMap('map_wbs_opp', wbs_element, '') 						AS %link_key,
+    Num(plan_cost) 																AS plan_amount,
+    If(fiscal_year > $(vCurYear)
+    	OR (fiscal_year = $(vCurYear) 
+        	AND fiscal_period_month_num >= $(vCurMonth)),
+        Num(mml_cost))															AS mml_amount,
+    Num(mml_cost)																AS mml_amount_all
+RESIDENT stg_mml_prior
+WHERE Exists(%typed_wbs, wbs_element);
+// 10/22/2026 - CPM - AMEP plan from the Jan snapshot. Replaces the live AMEP plan blanked above in the stg_bnp block
+CONCATENATE(fact_wbs_month)
+LOAD 
+	wbs_element & '|' & fiscal_year & Num(fiscal_period_month_num, '00') & 
+    '|||' & ApplyMap('map_wbs_opp', wbs_element, '') 							AS [%link_key], 
+    Num(plan_cost) 																AS plan_amount
+RESIDENT stg_amep_plan
+WHERE EXISTS(%typed_wbs, wbs_element);
+
+/////////////////////////////////////////////////// add below on 9/29/2026 to add history mml 
+CONCATENATE(fact_wbs_month)
+LOAD
+ wbs_element & '|' & fiscal_year & Num(fiscal_period_month_num, '00') 
+        & '|||' & ApplyMap('map_wbs_opp', wbs_element, '')       AS %link_key, 
+    Num(mml_cost)                 AS mml_amount_all 
+RESIDENT stg_fin 
+WHERE version_year = fiscal_year 
+    AND version_month_num = fiscal_period_month_num AND EXISTS(%typed_wbs, wbs_element);
+    
+ ////////////////////////////////////////////////   
+fact_allocation_year:
+LOAD
+	wbs_element & '|||' & fiscal_year 
+    & '|' & ApplyMap('map_wbs_opp', wbs_element, '') 							AS %link_key,
+    Num(fiscal_year_program_allocation) 										AS allocation_amount
+RESIDENT stg_alloc_cur
+WHERE Exists(%typed_wbs, wbs_element);
+
+CONCATENATE(fact_allocation_year)
+LOAD
+	wbs_element & '|||' & fiscal_year & '|' & opportunity_number 				AS [%link_key],
+    NUM(fiscal_year_program_allocation) 										AS allocation_amount
+RESIDENT stg_bnp_alloc
+WHERE EXISTS([%typed_wbs],wbs_element);
+
+fact_mml_history:
+LOAD 
+	wbs_element & '|' & 
+    	fiscal_year & 
+        Num(fiscal_period_month_num, '00') & '|' & version & '|'				AS %link_key,
+	Num(mml_cost)																AS mml_amount_hist,
+    If(fiscal_year * 100 + fiscal_period_month_num = ApplyMap('map_version_cut', version, 0) 
+        OR (version = '$(vCurrentVersion)' 
+        AND fiscal_year * 100 + fiscal_period_month_num > 
+        	ApplyMap('map_version_cut', version, 0)),1,0)						AS forecast_as_of_flag,
+        If(version = '$(vPriorVersion)', 1, 0) 									AS prior_version_flag,
+        If(version = '$(vCurrentVersion)', 1, 0) 								AS current_version_flag,
+        Num(actual_cost) 														AS actual_amount_hist
+RESIDENT stg_fin
+WHERE Exists(%typed_wbs, wbs_element);
+
+fact_allocation_history:
+LOAD
+	wbs_element & '||' & version & '|' & fiscal_year							AS %link_key,
+    Num(fiscal_year_program_allocation)											AS allocation_amount_hist
+RESIDENT stg_alloc
+WHERE Exists(%typed_wbs, wbs_element);
+
+fact_io_month:
+LOAD
+	'io|' & internal_order & '|' & fiscal_year & Num(fiscal_period_month, '00') AS [%link_key], 
+	Sum(actual_cost) 															AS io_actual_amount
+RESIDENT stg_io_cost
+GROUP BY internal_order, fiscal_year, fiscal_period_month;
+
+CONCATENATE(fact_io_month)
+LOAD
+	'io|' & internal_order & '|' & fiscal_year & Num(fiscal_period_month, '00') AS [%link_key],
+    If(fiscal_year > $(vCurYear)
+		OR (fiscal_year = $(vCurYear) AND fiscal_period_month >= $(vCurMonth)),
+		Num(mml_cost)) 	 														AS io_mml_amount,
+    Num(mml_cost)																AS io_mml_amount_all,
+	Num(plan_cost)																AS io_plan_amount,
+    Num(program_allocation_cost) AS io_program_allocation_amount
+RESIDENT stg_io_capital;
+
+LET vT = Now();
+TRACE >>> facts done: $(vT);
