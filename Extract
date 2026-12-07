@@ -1,0 +1,464 @@
+stg_date_names:
+Mapping LOAD * INLINE [
+  month, month_name
+  1, Jan
+  2, Feb
+  3, Mar
+  4, Apr
+  5, May
+  6, Jun
+  7, Jul
+  8, Aug
+  9, Sep
+  10, Oct
+  11, Nov
+  12, Dec
+];
+
+map_F135:
+Mapping LOAD * INLINE [
+    project, reporting_category
+    ME.5601,    Production WoC
+    ME.5008,    Production WoC
+    ME.7813,    Safety
+    ME.7814,    Safety
+    ME.7812,    Sustainment WoC
+    ME.7340,    Sustainment WoC
+    ME.7034,    ECU
+    ME.6973,    ECU
+    ME.8105,    CPT
+    ME.8104,    CPT
+    ];  
+  
+If $(vLoadFromSource) = 1 then
+  If $(vEnableRecon) then
+    recon_src:
+    LOAD [n] AS _src_rows;
+    SQL SELECT COUNT(*) AS n FROM $(vSrc).v_pme_mml_cost_all_versions_two_years_qlik_vw;
+//     SQL SELECT COUNT(*) AS n FROM $(vSrc).v_wbs_mml_plan_program_all_versions_two_years_vw;
+     
+    
+    LET vSrcRows = Peek('_src_rows', 0, 'recon_src');
+    DROP TABLE recon_src;
+    TRACE >>> [Financials] Source fact rows (pre-transform) = $(vSrcRows);
+  end if
+
+  stg_fin:
+  LOAD *;
+  SQL SELECT
+    f.wbs_element,
+    f.wbs_element_description,
+    f.program_area,
+    f.sub_program_area,
+
+    f.version,
+    CAST(f.version_year AS INT) AS version_year,
+    f.version_month,
+    CAST(f.version_month_num AS INT) AS version_month_num,
+    CAST(f.fiscal_year AS INT) AS fiscal_year,
+    CAST(f.fiscal_period_month_num AS INT) as fiscal_period_month_num,
+// editted line 61 to 64 to point historical mml data on 9/29/26
+    CAST(f.actual AS DOUBLE) AS actual_cost, 
+    CAST(f.mml AS DOUBLE) AS mml_cost,
+    CAST(f.plan AS DOUBLE) AS plan_cost
+  FROM $(vSrc).v_pme_mml_cost_all_versions_two_years_qlik_vw f;
+  
+  STORE stg_fin INTO [$(vFinRaw)/fin_raw.qvd](qvd);
+
+  tmp_fin_wbs:
+  LOAD DISTINCT wbs_element AS %fin_wbs RESIDENT stg_fin;
+  
+  // yearly program allocation (separate view, FY grain, versioned)
+  stg_alloc:
+  LOAD *;
+  SQL SELECT
+  	wbs_element,
+    version,
+    CAST(fiscal_year AS INT)					AS fiscal_year,
+    CAST(fiscal_year_program_allocation AS DOUBLE) AS fiscal_year_program_allocation
+  FROM $(vSrc).v_pme_program_allocation_all_versions_two_years_qlik_vw;
+  STORE stg_alloc INTO [$(vFinRaw)/alloc_raw.qvd](qvd);
+  
+  stg_alloc_cur:
+  LOAD *;
+  SQL SELECT
+  	//wbs_element,
+    COALESCE(NULLIF(wbs_element, ''), CONCAT(project, ' - unspecified')) AS wbs_element,
+    CAST(year AS INT) AS fiscal_year,
+    CAST(SUM(CAST(planned_dollar_amount AS DOUBLE)) AS DOUBLE) AS fiscal_year_program_allocation
+    FROM $(vSrc).pme_mml_cost_data
+    WHERE COALESCE(wbs_element, project) IS NOT NULL
+    	AND budgeting_metric = 'Program_Allocation'
+    GROUP BY wbs_element, project, year;
+    STORE stg_alloc_cur INTO [$(vFinRaw)/alloc_cur_raw.qvd](qvd);
+    
+  stg_bnp:
+  LOAD *;
+  SQL SELECT 
+  	wbs_element,
+    project,
+    program_area,
+    sub_program_area,
+    opportunity_number,
+    opportunity,
+    mp_number,
+    CAST(fiscal_year AS INT) AS fiscal_year,
+    CAST(month AS INT) AS fiscal_period_month_num,
+    CAST(SUM(plan) AS DOUBLE) 							AS plan_cost,
+    CAST(SUM(mml) AS DOUBLE) 							AS mml_cost
+    FROM $(vSrc).v_bnp_year_month_costs_vw
+    WHERE wbs_element IS NOT NULL
+    GROUP BY wbs_element, 
+    	project,
+    	program_area, 
+        sub_program_area, 
+        opportunity_number, 
+    	opportunity, 
+        mp_number, 
+        fiscal_year, 
+        month;
+  STORE stg_bnp INTO [$(vFinRaw)/bnp_raw.qvd](qvd);
+
+  CONCATENATE(tmp_fin_wbs)
+  LOAD DISTINCT wbs_element AS %fin_wbs RESIDENT stg_bnp;
+  
+  stg_bnp_alloc:
+  LOAD *;
+  SQL SELECT
+  	wbs_element,
+    opportunity_number,
+    CAST(fiscal_year AS INT) 							AS fiscal_year,
+    CAST(SUM(CAST(BUDGET AS DOUBLE)) AS DOUBLE) 		AS fiscal_year_program_allocation
+  FROM $(vSrc).v_bnp_year_costs_vw
+  WHERE wbs_element IS NOT NULL
+  GROUP BY wbs_element, 
+  	opportunity_number, 
+    fiscal_year;
+  
+  STORE stg_bnp_alloc INTO [$(vFinRaw)/bnp_alloc_raw.qvd](qvd);
+  
+  // 10/22/2026 - CPM - AMEP Plan from the Jan Snapshot view. Per business all AMEP plan comes from here, including WBS that later dropped out of live B&P view
+  stg_amep_plan:
+  NoConcatenate
+  LOAD *;
+  SQL SELECT
+  	wbs_element, 
+    CAST(fiscal_year AS INT) 							AS fiscal_year,
+    CAST(month AS INT) 									AS fiscal_period_month_num,
+    CAST(SUM(month_plan_value) AS DOUBLE) 				AS plan_cost
+  FROM $(vSrc).v_bnp_january_snapshots_monthly_allocations_vw
+  WHERE program_name = 'Advanced Engines (AMEP)'
+  	AND wbs_element IS NOT NULL
+  GROUP BY wbs_element, fiscal_year, month;
+  STORE stg_amep_plan INTO [$(vFinRaw)/amep_plan_raw.qvd](qvd);
+
+  stg_mml_prior:
+  NOCONCATENATE
+  LOAD *;
+  SQL SELECT
+  	wbs_element,
+    program_area,
+    sub_program_area,
+    CAST(year AS INT) 									AS fiscal_year,
+    CAST(month AS INT) 									AS fiscal_period_month_num,
+    CAST(SUM(CASE WHEN budgeting_metric = 'Plan' 
+    	AND CAST(year AS INT) < 2026 
+        THEN planned_dollar_amount END) AS DOUBLE) 		AS plan_cost,
+    CAST(SUM(CASE WHEN budgeting_metric = 'Forecast' 
+    	THEN planned_dollar_amount END) AS DOUBLE) 		AS mml_cost
+  FROM $(vSrc).pme_mml_cost_data
+  WHERE wbs_element IS NOT NULL
+  GROUP BY wbs_element, 
+  	program_area, 
+    sub_program_area, 
+    year, 
+    month;
+  STORE stg_mml_prior INTO [$(vFinRaw)/mml_prior_raw.qvd](qvd);
+  
+  map_wbs_type_src:
+  LOAD wbs_element, project_type AS raw_type;
+  SQL 
+  SELECT 
+  	wbs_element, 
+    project_type
+  FROM $(vSrc).pme_mml_cost_data
+  WHERE wbs_element IS NOT NULL;
+
+  CONCATENATE(map_wbs_type_src)
+  LOAD wbs_element, "Project_Type" AS raw_type;
+  SQL
+  SELECT wbs_element, Project_Type
+  FROM $(vSrc).bnp_qlik_vw
+  WHERE wbs_element IS NOT NULL;
+  STORE map_wbs_type_src INTO [$(vFinRaw)/wbs_type_raw.qvd](qvd);
+
+  map_wbs_type:
+  MAPPING LOAD 
+  	wbs_element, raw_type 
+  RESIDENT map_wbs_type_src;
+  DROP TABLE map_wbs_type_src;
+
+  // wbs_element -> program_manager map
+  map_wbs_pm_src:
+  LOAD wbs_element, program_manager AS pm;
+  SQL SELECT wbs_element, program_manager
+      FROM $(vSrc).pme_mml_cost_data
+      WHERE wbs_element IS NOT NULL;
+
+  CONCATENATE(map_wbs_pm_src)
+  LOAD wbs_element, "Program_Manager" as pm;
+  SQL SELECT wbs_element, Program_Manager
+      FROM $(vSrc).bnp_qlik_vw
+      WHERE wbs_element IS NOT NULL;
+
+  STORE map_wbs_pm_src INTO [$(vFinRaw)/wbs_pm_raw.qvd](qvd);
+  
+  map_wbs_pm:
+  MAPPING LOAD wbs_element, pm RESIDENT map_wbs_pm_src;
+  DROP TABLE map_wbs_pm_src;
+
+  // Project POC attributes (keyed on wbs_element)
+  stg_wbs_poc:
+  LOAD *;
+  SQL SELECT 
+  	wbs_element,
+    title						AS project_title,
+    pm_name,
+    finance_name,
+    technical_name,
+    CAST(current_year_budget AS DOUBLE) AS current_year_budget,
+    pop_start,
+    pop_end
+  FROM $(vSrc).pme_discretionary_project;
+  
+  CONCATENATE(stg_wbs_poc)
+  LOAD *;
+  SQL SELECT
+  	wbs_element,
+    title 						AS project_title,
+    pm_name,
+    finance_name,
+    technical_name,
+    CAST(NULL AS DOUBLE) 		AS current_year_budget,
+    CAST(NULL AS DATE) 			AS pop_start,
+    CAST(NULL AS DATE) 			AS pop_end
+  FROM $(vSrc).pme_sales_project;
+  
+  STORE stg_wbs_poc INTO [$(vFinRaw)/wbs_poc_raw.qvd](qvd);
+  
+  stg_wbs_hier:
+  LOAD *;
+  SQL SELECT
+	wbs_element,
+	project_description,
+    program_area,
+    sub_program_area,
+    wbs1,
+    wbs1_description,
+    wbs2,
+    wbs2_description,
+    wbs3,
+    wbs3_description,
+    wbs4,
+    wbs4_description,
+    wbs5,
+    wbs5_description
+  FROM hive_metastore.prd_pmx_dp_accounting.wbs_summary
+  WHERE project_type <> 'Sales';
+  
+  STORE stg_wbs_hier INTO [$(vFinRaw)/wbs_hier_raw.qvd](qvd);
+  
+  // Puspal - 2026-09-08 9:09AM - exclude wbs_elements which have entries 
+  //   in wbs_monthly_costs but not wbs_summary (in WHERE clause below)
+  stg_sap:
+  LOAD *;
+  SQL SELECT
+	wbs_element,
+	profitability_metric,
+	network,
+	network_short_text,
+	nae_element,
+	nae_element_short_text,
+    activity,
+    activity_short_text,
+	cost_center,
+	cost_center_text,
+	profit_center,
+	profit_center_description,
+	sap_proj_type,
+	CAST(fiscal_year AS INT) AS fiscal_year,
+	CAST(fiscal_period_month AS INT) AS fiscal_period_month,
+	CAST(SUM(CASE WHEN budgeting_metric = 'actuals' THEN dollar_amount END) AS DOUBLE) AS actual_cost_raw,
+	CAST(SUM(CASE WHEN budgeting_metric = 'PV0' THEN dollar_amount END) AS DOUBLE) AS pv0_cost_raw
+  FROM hive_metastore.prd_pmx_dp_accounting.wbs_monthly_costs c
+  WHERE sap_proj_type IN ('YA', 'YC', 'YI', 'YR', 'YB', 'YD', 'YJ', 'YK')
+  	AND wbs_element NOT LIKE 'ME.7334%'
+  	AND wbs_element NOT IN (
+  		'CE.0100-BB-02','CE.1239-01-01','CE.1239-01-03','CE.1239-01-08','CE.1239-01-12',
+        'CE.1239-01-15','ME.0100-BB-02','ME.1110-99','ME.1120-00','ME.1160-99',
+        'ME.1386-04-00','ME.1386-99-99'
+  	)
+  	GROUP BY 
+		wbs_element, 
+        profitability_metric, 
+        network, 
+        network_short_text, 
+        nae_element, 
+        nae_element_short_text, 
+        activity, 
+        activity_short_text, 
+        cost_center, 
+        cost_center_text, 
+        profit_center, 
+        profit_center_description, 
+        sap_proj_type, 
+        fiscal_year, 
+        fiscal_period_month;
+  STORE stg_sap INTO [$(vFinRaw)/sap_raw.qvd](qvd);
+  
+  stg_io_cost:
+  LOAD *;
+  SQL SELECT
+	REPLACE(LTRIM(REPLACE(internal_order_number, '0', ' ')), ' ', '0') AS internal_order,
+    internal_order_description AS io_description,
+    CAST(year AS INT) AS fiscal_year,
+    CAST(month AS INT) as fiscal_period_month,
+    CAST(SUM(actual_cost) AS DOUBLE) AS actual_cost
+    FROM hive_metastore.prd_pmx_dp_accounting.internal_order_costs_me
+//  FROM hive_metastore.prd_pmx_stg_data_products.internal_order_costs_me
+ // Added Me table  
+  WHERE LEN(internal_order_number) > 2
+	GROUP BY 
+		REPLACE(LTRIM(REPLACE(internal_order_number, '0', ' ')), ' ', '0'), 
+		internal_order_description,
+        year,
+		month;
+  STORE stg_io_cost INTO [$(vFinRaw)/io_cost_raw.qvd](qvd);
+
+  stg_io_master:
+  LOAD *;
+  SQL SELECT
+	REPLACE(LTRIM(REPLACE(internal_order_number, '0', ' ')), ' ', '0') AS internal_order,
+	CAST(budget AS DOUBLE)	 AS annual_budget,
+	CAST(allotted AS DOUBLE) AS allotted,
+	CAST(open_commitment AS DOUBLE) AS open_commitment
+     FROM hive_metastore.prd_pmx_dp_accounting.internal_order_master_me
+ // old table  FROM hive_metastore.prd_pmx_stg_data_products.internal_order_master
+  // Add ME table prd_pmx_dp_accounting/internal_order_costs_me
+  WHERE LEN(internal_order_number) > 2;
+  STORE stg_io_master INTO [$(vFinRaw)/io_master_raw.qvd](qvd);
+  
+  stg_io_capital:
+  LOAD *;
+  SQL SELECT
+	internal_order_number AS internal_order,
+	internal_order_description AS io_description,
+	ecar,
+	program_manager,
+	finance_poc,
+	program_area,
+	budget_owner,
+	CAST(year AS INT) AS fiscal_year,
+    CAST(month AS INT) AS fiscal_period_month,
+	CAST(mml_month_cost AS DOUBLE) AS mml_cost,
+	CAST(plan_month_cost AS DOUBLE) AS plan_cost,
+	CAST(program_allocation_month_cost AS DOUBLE) AS program_allocation_cost
+  FROM $(vSrc).me_disc_capital_sheet_qlik_vw;
+  STORE stg_io_capital INTO [$(vFinRaw)/io_capital_raw.qvd](qvd);
+ 
+ 
+ // added F135 category inline table 9/22/26 to do POC  
+//   stg_F135:
+//   LOAD * INLINE [
+//     reporting_category, project, profit_center, project_type, program_area
+
+//     Production WoC,    ME.5601,    200220,    E&D,    F135
+//     Production WoC,    ME.5008,    200053,    IR&D,   F135
+//     Safety,            ME.7813,    200220,    E&D,    F135
+//     Safety,            ME.7814,    200053,    IR&D,   F135
+//     Sustainment WoC,   ME.7812,    200220,    E&D,    F135
+//     Sustainment WoC,   ME.7340,    200053,    IR&D,   F135
+//     ECU,               ME.7034,    200220,    E&D,    F135
+//     ECU,               ME.6973,    200053,    IR&D,   F135
+//     CPT,               ME.8105,    200220,    E&D,    F135
+//     CPT,               ME.8104,    200053,    IR&D,   F135
+//     ];
+//   STORE stg_F135 INTO [$(vFinRaw)/f135_inline_raw.qvd](qvd);
+
+
+
+Else
+	stg_fin:
+    LOAD * FROM [$(vFinRaw)/fin_raw.qvd](qvd);
+    
+//     stg_F135:
+//     LOAD * FROM [$(vFinRaw)/f135_inline_raw.qvd](qvd);
+  	
+    tmp_fin_wbs:
+  	LOAD DISTINCT wbs_element AS %fin_wbs RESIDENT stg_fin;
+    
+    stg_alloc:
+    LOAD * FROM [$(vFinRaw)/alloc_raw.qvd](qvd);
+    
+    stg_alloc_cur:
+    LOAD * FROM [$(vFinRaw)/alloc_cur_raw.qvd](qvd);
+    
+    stg_bnp:
+	LOAD * FROM [$(vFinRaw)/bnp_raw.qvd](qvd);
+    
+    CONCATENATE(tmp_fin_wbs)
+    LOAD DISTINCT wbs_element AS %fin_wbs RESIDENT stg_bnp;
+    
+    stg_bnp_alloc:
+    LOAD * FROM [$(vFinRaw)/bnp_alloc_raw.qvd](qvd);
+    // 10/22/2026 - CPM - reload AMEP snapshot plan from existing raw QVD
+    stg_amep_plan:
+    NoConcatenate
+    LOAD * FROM [$(vFinRaw)/amep_plan_raw.qvd](qvd);
+    
+    stg_mml_prior:
+    LOAD * FROM [$(vFinRaw)/mml_prior_raw.qvd](qvd);
+    
+    stg_wbs_poc:
+	LOAD * FROM [$(vFinRaw)/wbs_poc_raw.qvd](qvd);
+
+	stg_wbs_hier:
+	LOAD * FROM [$(vFinRaw)/wbs_hier_raw.qvd](qvd);
+    
+	stg_sap:
+	LOAD * FROM [$(vFinRaw)/sap_raw.qvd](qvd);
+    
+    stg_io_cost:
+	LOAD * FROM [$(vFinRaw)/io_cost_raw.qvd](qvd);
+    
+    stg_io_master:
+	LOAD * FROM [$(vFinRaw)/io_master_raw.qvd](qvd);
+    
+	stg_io_capital:
+    LOAD * FROM [$(vFinRaw)/io_capital_raw.qvd](qvd);
+    
+    map_wbs_type_src:
+	LOAD * FROM [$(vFinRaw)/wbs_type_raw.qvd](qvd);
+	map_wbs_type:
+	MAPPING LOAD wbs_element, raw_type RESIDENT map_wbs_type_src;
+	DROP TABLE map_wbs_type_src;
+    
+    map_wbs_pm_src:
+    LOAD * FROM [$(vFinRaw)/wbs_pm_raw.qvd](qvd);
+	map_wbs_pm:
+	MAPPING LOAD wbs_element, pm RESIDENT map_wbs_pm_src;
+	DROP TABLE map_wbs_pm_src;
+    
+End If
+
+DROP TABLE tmp_fin_wbs;
+
+LET vT = Now();
+TRACE >>> Extract Done: $(vT);
+LET vFinRows = NoOfRows('stg_fin');
+TRACE >>> stg_fin rows: $(vFinRows);
+If $(vEnableRecon) = 1 AND $(vLoadFromSource) = 1 then
+	If $(vFinRows) > $(vSrcRows) then
+    	TRACE *** WARNING: stg_fin ($(vFinRows) > source ($(vSrcRows)) - a join fanned out ***;
+    Endif
+Endif
